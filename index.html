@@ -162,7 +162,11 @@ try {
       <div class="card">
         <div style="display: flex; justify-content: space-between; align-items: center;">
           <h3 class="cute-title">Global Community Leaderboard</h3>
-          <span class="badge">Live Top Focusers</span>
+          <div class="year-nav" role="group" aria-label="Leaderboard period">
+            <button id="lbPrev" class="year-btn" onclick="shiftLeaderboard(-1)" aria-label="Previous leaderboard" disabled>‹</button>
+            <span id="lbLabel" class="year-label">This Week</span>
+            <button id="lbNext" class="year-btn" onclick="shiftLeaderboard(1)" aria-label="Next leaderboard">›</button>
+          </div>
         </div>
         
         <p id="leaderboardSubtitle" style="text-align: center; color: var(--subtext); margin: 12px 0; font-style: italic;">
@@ -1799,6 +1803,7 @@ try {
     query, 
     orderBy, 
     limit, 
+    where, 
     onSnapshot,
     runTransaction
   } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
@@ -2087,6 +2092,7 @@ try {
 
     const userRef = doc(db, "users", currentUser.uid);
     const totalFocus = Number(localStorage.getItem('weeklyFocus')) || 0;
+    const period = currentPeriodStats();
 
     try {
       await setDoc(userRef, {
@@ -2094,6 +2100,10 @@ try {
         photoURL: currentUser.photoURL || "",
         points: Number(localStorage.getItem('userPoints')) || 0,
         totalFocusMinutes: totalFocus,
+        weekKey: period.weekKey,
+        weekMinutes: period.weekMinutes,
+        monthKey: period.monthKey,
+        monthMinutes: period.monthMinutes,
         lastActive: new Date()
       }, { merge: true });
     } catch (e) {
@@ -2101,12 +2111,50 @@ try {
     }
   };
 
-  // --- LIVE LEADERBOARD LISTENERS ---
+  // --- WEEKLY / MONTHLY LEADERBOARD ---
+  // Each user document stores this week's and this month's minutes together with the period they belong to
+  // (weekKey = the Monday's date, monthKey = YYYY-MM). The board only reads users whose key matches the
+  // current period, so old numbers drop off automatically when a new week or month starts.
+  let leaderboardMode = 'week';   // 'week' | 'month'
   let leaderboardUnsubscribe = null;
+
+  const pad2 = n => String(n).padStart(2, '0');
+  const ymd = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+  function currentPeriodStats() {
+    const now = new Date();
+    const monday = new Date(now); monday.setHours(0, 0, 0, 0);
+    monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+    const weekKey = ymd(monday), todayKey = ymd(now), monthKey = todayKey.slice(0, 7);
+    let weekMinutes = 0, monthMinutes = 0;
+    for (const [k, v] of Object.entries(readObj('focusLog'))) {
+      const m = Number(v) || 0;
+      if (k >= weekKey && k <= todayKey) weekMinutes += m;
+      if (k.startsWith(monthKey)) monthMinutes += m;
+    }
+    return { weekKey, weekMinutes, monthKey, monthMinutes };
+  }
+
+  function updateLeaderboardNav() {
+    const label = document.getElementById('lbLabel');
+    const prev = document.getElementById('lbPrev'), next = document.getElementById('lbNext');
+    if (label) label.textContent = leaderboardMode === 'week' ? 'This Week' : 'This Month';
+    if (prev) prev.disabled = leaderboardMode === 'week';
+    if (next) next.disabled = leaderboardMode === 'month';
+  }
+
+  // Arrow buttons: -1 = weekly, +1 = monthly
+  window.shiftLeaderboard = (dir) => {
+    const next = dir > 0 ? 'month' : 'week';
+    if (next === leaderboardMode) return;
+    leaderboardMode = next;
+    updateLeaderboardNav();
+    if (currentUser) listenToLeaderboard();
+  };
 
   function listenToLeaderboard() {
     // Avoid stacking up a new realtime listener every time someone signs
-    // in/out/in again — the old code never cleaned up the previous one.
+    // in/out/in again or switches between weekly and monthly.
     if (leaderboardUnsubscribe) {
       leaderboardUnsubscribe();
       leaderboardUnsubscribe = null;
@@ -2114,45 +2162,53 @@ try {
 
     const leaderboardEls = document.querySelectorAll('.leaderboard-target');
     if (!leaderboardEls.length) return;
+    updateLeaderboardNav();
 
-    const q = query(collection(db, "users"), orderBy("totalFocusMinutes", "desc"), limit(5));
+    const isWeek = leaderboardMode === 'week';
+    const keyField = isWeek ? 'weekKey' : 'monthKey';
+    const minsField = isWeek ? 'weekMinutes' : 'monthMinutes';
+    const period = currentPeriodStats();
+    const keyValue = isWeek ? period.weekKey : period.monthKey;
+
+    // Equality-only filter, so no extra Firestore index is needed; sorted here instead.
+    const q = query(collection(db, "users"), where(keyField, "==", keyValue), limit(200));
 
     leaderboardUnsubscribe = onSnapshot(q, (snapshot) => {
-      const rows = [];
+      const users = [];
+      snapshot.forEach((d) => {
+        const u = d.data();
+        const mins = Number(u[minsField]) || 0;
+        if (mins > 0) users.push({ u, mins });
+      });
+      users.sort((a, b) => b.mins - a.mins);
+      const top = users.slice(0, 5);
 
-      if (snapshot.empty) {
+      if (!top.length) {
+        const msg = `No rankings yet ${isWeek ? 'this week' : 'this month'}! Complete a focus session to be #1.`;
         leaderboardEls.forEach(el => {
-          el.innerHTML = `<p style="color: var(--subtext); text-align: center;">No rankings yet! Complete focus sessions to be #1.</p>`;
+          el.innerHTML = `<p style="color: var(--subtext); text-align: center;">${msg}</p>`;
         });
         return;
       }
 
-      let rank = 1;
-      snapshot.forEach((doc) => {
-        const u = doc.data();
+      const html = top.map(({ u, mins }, i) => {
+        const rank = i + 1;
         const rankMedal = rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `#${rank}`;
-        rows.push(`
+        return `
           <div class="leaderboard-row">
             <div class="leaderboard-row-who">
               <span class="leaderboard-rank">${rankMedal}</span>
               <span class="leaderboard-name">${escHtml(u.displayName || 'Anonymous Sprout')}</span>
             </div>
             <div class="leaderboard-row-stats">
-              <span>⏱️ <strong>${fmtDur(Number(u.totalFocusMinutes) || 0)}</strong></span>
+              <span>⏱️ <strong>${fmtDur(mins)}</strong></span>
               <span>🪙 <strong>${Number(u.points) || 0}</strong> pts</span>
             </div>
           </div>
-        `);
-        rank++;
-      });
-
-      const html = rows.join('');
+        `;
+      }).join('');
       leaderboardEls.forEach(el => { el.innerHTML = html; });
     }, (error) => {
-      // Without this, a failed read (almost always Firestore security
-      // rules blocking it) failed completely silently — the placeholder
-      // text just sat there forever with no error visible anywhere on
-      // the page, only in the browser console.
       console.error("Leaderboard read failed:", error.code, error.message);
       leaderboardEls.forEach(el => {
         el.innerHTML = `<p style="color: var(--danger); text-align: center; font-size: 0.85rem;">Couldn't load the leaderboard (${escHtml(error.code || 'error')}). Check your Firestore security rules or console for details.</p>`;

@@ -2104,6 +2104,8 @@ try {
         weekMinutes: period.weekMinutes,
         monthKey: period.monthKey,
         monthMinutes: period.monthMinutes,
+        yearKey: period.yearKey,
+        yearMinutes: period.yearMinutes,
         lastActive: new Date()
       }, { merge: true });
     } catch (e) {
@@ -2115,7 +2117,9 @@ try {
   // Each user document stores this week's and this month's minutes together with the period they belong to
   // (weekKey = the Monday's date, monthKey = YYYY-MM). The board only reads users whose key matches the
   // current period, so old numbers drop off automatically when a new week or month starts.
-  let leaderboardMode = 'week';   // 'week' | 'month'
+  const LB_MODES = ['week', 'month', 'year', 'all'];
+  const LB_LABELS = { week: 'This Week', month: 'This Month', year: 'This Year', all: 'All Time' };
+  let leaderboardMode = 'week';
   let leaderboardUnsubscribe = null;
 
   const pad2 = n => String(n).padStart(2, '0');
@@ -2125,29 +2129,31 @@ try {
     const now = new Date();
     const monday = new Date(now); monday.setHours(0, 0, 0, 0);
     monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
-    const weekKey = ymd(monday), todayKey = ymd(now), monthKey = todayKey.slice(0, 7);
-    let weekMinutes = 0, monthMinutes = 0;
+    const weekKey = ymd(monday), todayKey = ymd(now), monthKey = todayKey.slice(0, 7), yearKey = todayKey.slice(0, 4);
+    let weekMinutes = 0, monthMinutes = 0, yearMinutes = 0;
     for (const [k, v] of Object.entries(readObj('focusLog'))) {
       const m = Number(v) || 0;
       if (k >= weekKey && k <= todayKey) weekMinutes += m;
       if (k.startsWith(monthKey)) monthMinutes += m;
+      if (k.startsWith(yearKey)) yearMinutes += m;
     }
-    return { weekKey, weekMinutes, monthKey, monthMinutes };
+    return { weekKey, weekMinutes, monthKey, monthMinutes, yearKey, yearMinutes };
   }
 
   function updateLeaderboardNav() {
     const label = document.getElementById('lbLabel');
     const prev = document.getElementById('lbPrev'), next = document.getElementById('lbNext');
-    if (label) label.textContent = leaderboardMode === 'week' ? 'This Week' : 'This Month';
-    if (prev) prev.disabled = leaderboardMode === 'week';
-    if (next) next.disabled = leaderboardMode === 'month';
+    const i = LB_MODES.indexOf(leaderboardMode);
+    if (label) label.textContent = LB_LABELS[leaderboardMode];
+    if (prev) prev.disabled = i === 0;
+    if (next) next.disabled = i === LB_MODES.length - 1;
   }
 
-  // Arrow buttons: -1 = weekly, +1 = monthly
+  // Arrow buttons: -1 = previous board, +1 = next board (Week > Month > Year > All Time)
   window.shiftLeaderboard = (dir) => {
-    const next = dir > 0 ? 'month' : 'week';
-    if (next === leaderboardMode) return;
-    leaderboardMode = next;
+    const i = LB_MODES.indexOf(leaderboardMode) + (dir > 0 ? 1 : -1);
+    if (i < 0 || i >= LB_MODES.length) return;
+    leaderboardMode = LB_MODES[i];
     updateLeaderboardNav();
     if (currentUser) listenToLeaderboard();
   };
@@ -2164,14 +2170,20 @@ try {
     if (!leaderboardEls.length) return;
     updateLeaderboardNav();
 
-    const isWeek = leaderboardMode === 'week';
-    const keyField = isWeek ? 'weekKey' : 'monthKey';
-    const minsField = isWeek ? 'weekMinutes' : 'monthMinutes';
     const period = currentPeriodStats();
-    const keyValue = isWeek ? period.weekKey : period.monthKey;
+    const cfg = {
+      week:  { keyField: 'weekKey',  keyValue: period.weekKey,  minsField: 'weekMinutes',  when: 'this week' },
+      month: { keyField: 'monthKey', keyValue: period.monthKey, minsField: 'monthMinutes', when: 'this month' },
+      year:  { keyField: 'yearKey',  keyValue: period.yearKey,  minsField: 'yearMinutes',  when: 'this year' },
+      all:   { minsField: 'totalFocusMinutes', when: 'yet' }
+    }[leaderboardMode];
+    const minsField = cfg.minsField;
 
-    // Equality-only filter, so no extra Firestore index is needed; sorted here instead.
-    const q = query(collection(db, "users"), where(keyField, "==", keyValue), limit(200));
+    // Period boards: equality-only filter (no extra Firestore index needed), sorted here instead.
+    // All Time: ranked by the saved lifetime total.
+    const q = leaderboardMode === 'all'
+      ? query(collection(db, "users"), orderBy("totalFocusMinutes", "desc"), limit(5))
+      : query(collection(db, "users"), where(cfg.keyField, "==", cfg.keyValue), limit(200));
 
     leaderboardUnsubscribe = onSnapshot(q, (snapshot) => {
       const users = [];
@@ -2184,7 +2196,7 @@ try {
       const top = users.slice(0, 5);
 
       if (!top.length) {
-        const msg = `No rankings yet ${isWeek ? 'this week' : 'this month'}! Complete a focus session to be #1.`;
+        const msg = `No rankings ${cfg.when}! Complete a focus session to be #1.`;
         leaderboardEls.forEach(el => {
           el.innerHTML = `<p style="color: var(--subtext); text-align: center;">${msg}</p>`;
         });
